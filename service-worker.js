@@ -1,5 +1,5 @@
 /* SANY service worker: cache only same-origin app shell/assets. Never intercept POST/API. */
-const CACHE_VERSION = 'sany-shell-v3.3.0';
+const CACHE_VERSION = 'sany-shell-v3.3.1';
 const APP_SHELL = [
   './',
   './index.html',

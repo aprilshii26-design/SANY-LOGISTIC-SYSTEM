@@ -1,6 +1,6 @@
 /**
  * SANY LOGISTIC SYSTEM
- * FRONTEND v3.3.0
+ * FRONTEND v3.3.1
  * Batch Processing + IndexedDB
  * QC-style per-file attachment upload for Self Pickup + DO Balik
  */
@@ -3316,6 +3316,8 @@ const LOGISTIC_ATTACHMENT_COMPRESSION = Object.freeze({
 let currentAttachmentDraft = null;
 let logisticAttachmentCompressionActive = 0;
 const logisticAttachmentCompressionWaiters = [];
+let logisticAttachmentUploadRunnerPromise = null;
+const logisticPendingAttachmentAddTasks = new Set();
 
 function createLogisticAttachmentId(prefix) {
   const bytes = new Uint8Array(16);
@@ -3436,8 +3438,17 @@ async function ensureLogisticAttachmentDraft(menu, doNumber) {
 }
 
 async function restoreLocalLogisticAttachmentDraft(menu, doNumber) {
-  try { await ensureLogisticAttachmentDraft(menu, doNumber); renderAttachmentPreviews(); }
-  catch (error) {
+  try {
+    const draft = await ensureLogisticAttachmentDraft(menu, doNumber);
+    renderAttachmentPreviews();
+    const records = await getLogisticAttachmentFiles(draft.draftId);
+    if (records.some(record => ['LOCAL', 'PENDING', 'UPLOADING'].includes(record.status))) {
+      // Match QC: a recovered draft resumes upload automatically without waiting for Save.
+      startLogisticAttachmentUploadPipeline(false).catch(error => {
+        console.warn('[SANY Logistic] Background upload resume deferred:', error);
+      });
+    }
+  } catch (error) {
     console.warn('[SANY Logistic] Draft attachment restore deferred:', error);
     const status = document.getElementById('saveStatus');
     if (status) status.textContent = 'Draft sebelumnya belum dapat dipulihkan: ' + error.message;
@@ -3627,6 +3638,111 @@ async function syncLogisticAttachmentSessionStatus(draft, token) {
   return response;
 }
 
+async function ensureLogisticAttachmentServerSession(draft, token) {
+  const values = getLogisticAttachmentFormValues();
+  const response = await callAppsScript({
+    action: 'CREATE_LOGISTIC_ATTACHMENT_SESSION', idToken: token,
+    draftId: draft.draftId, menu: draft.menu, doNumber: values.doNumber || draft.doNumber,
+    remarks: values.remarks || '', inputMethod: inputMethod
+  });
+  if (!response.success) throw new Error(response.message || 'Gagal membuat sesi upload.');
+  if (response.session?.status === 'FINALIZED') {
+    return { finalized: true, session: response.session, result: response.finalized || null };
+  }
+  const sessionId = response.session?.sessionId || draft.serverSessionId;
+  if (!sessionId) throw new Error('Server tidak mengembalikan Session ID.');
+  draft.serverSessionId = sessionId;
+  draft.doNumber = String(values.doNumber || draft.doNumber || '').trim();
+  draft.remarks = values.remarks || '';
+  draft.inputMethod = inputMethod;
+  draft.status = 'UPLOADING';
+  draft.updatedAt = new Date().toISOString();
+  await putLogisticAttachmentDraft(draft);
+  return { finalized: false, session: response.session, sessionId };
+}
+
+/**
+ * Background uploader: selecting/capturing a file persists it locally, then
+ * immediately creates/reuses the server session and starts up to eight workers.
+ * Save is reserved for waiting/retrying and finalizing the transaction row.
+ */
+async function startLogisticAttachmentUploadPipeline(retryFailed = false) {
+  if (!currentAttachmentDraft || !auth.currentUser) return;
+  const values = getLogisticAttachmentFormValues();
+  if (!values.doNumber) {
+    const status = document.getElementById('saveStatus');
+    if (status) status.textContent = 'Lampiran tersimpan di perangkat. Isi DO Number untuk memulai upload otomatis.';
+    return;
+  }
+
+  // If another picker action added files while workers were active, wait for
+  // that run and then scan IndexedDB again for the newly added records.
+  if (logisticAttachmentUploadRunnerPromise) {
+    await logisticAttachmentUploadRunnerPromise;
+    return startLogisticAttachmentUploadPipeline(retryFailed);
+  }
+
+  const runner = (async () => {
+    const draft = await ensureLogisticAttachmentDraft(currentAttachmentDraft.menu, values.doNumber);
+    const token = await auth.currentUser.getIdToken();
+    const status = document.getElementById('saveStatus');
+    if (status) status.textContent = 'Menyiapkan sesi dokumentasi untuk upload otomatis...';
+
+    const sessionResult = await ensureLogisticAttachmentServerSession(draft, token);
+    if (sessionResult.finalized) {
+      throw new Error('Sesi dokumentasi ini sudah difinalisasi. Periksa transaksi sebelum menambahkan lampiran baru.');
+    }
+    const sessionId = sessionResult.sessionId;
+    await syncLogisticAttachmentSessionStatus(draft, token).catch(error => {
+      console.warn('[SANY Logistic] Upload status reconciliation deferred:', error);
+    });
+
+    let retryUsed = false;
+    for (let pass = 0; pass < 10; pass++) {
+      const records = await getLogisticAttachmentFiles(draft.draftId);
+      records.sort((a, b) => Number(a.sequence || 0) - Number(b.sequence || 0));
+      const pending = records.filter(record =>
+        ['LOCAL', 'PENDING', 'UPLOADING'].includes(record.status) ||
+        (retryFailed && !retryUsed && record.status === 'FAILED' && record.blob?.size)
+      );
+      if (!pending.length) break;
+
+      for (const record of pending) {
+        record.status = 'PENDING';
+        record.error = '';
+        await putLogisticAttachmentFile(record);
+      }
+      if (retryFailed && !retryUsed) retryUsed = true;
+      if (status) status.textContent = `Upload otomatis dimulai · ${pending.length} lampiran diproses paralel...`;
+      await runLogisticAttachmentWorkers(pending, sessionId, token, status);
+      retryFailed = false;
+    }
+
+    const finalRecords = await getLogisticAttachmentFiles(draft.draftId);
+    const uploaded = finalRecords.filter(record => record.status === 'UPLOADED').length;
+    const failed = finalRecords.filter(record => record.status === 'FAILED').length;
+    const pending = finalRecords.filter(record => ['LOCAL', 'PENDING', 'UPLOADING'].includes(record.status)).length;
+    if (status) {
+      status.textContent = failed
+        ? `${uploaded} lampiran tersimpan di Drive · ${failed} gagal. Tekan SIMPAN untuk mencoba ulang dan finalisasi.`
+        : pending
+          ? `${uploaded} tersimpan · ${pending} masih menunggu upload.`
+          : uploaded
+            ? `${uploaded} lampiran sudah tersimpan di Drive. Siap difinalisasi saat SIMPAN ditekan.`
+            : 'Belum ada lampiran yang perlu diunggah.';
+    }
+    renderAttachmentPreviews();
+    return { uploaded, failed, pending, sessionId };
+  })();
+
+  logisticAttachmentUploadRunnerPromise = runner;
+  try {
+    return await runner;
+  } finally {
+    if (logisticAttachmentUploadRunnerPromise === runner) logisticAttachmentUploadRunnerPromise = null;
+  }
+}
+
 async function clearLogisticAttachmentDraftData(draftId) {
   const files = await getLogisticAttachmentFiles(draftId);
   await Promise.all(files.map(file => deleteLogisticAttachmentFile(file.attachmentId)));
@@ -3642,107 +3758,65 @@ async function submitLogisticAttachmentTransaction(menuId) {
   const button = document.getElementById('saveButton');
   if (!doNumber) { showToast('DO Number wajib diisi!', 'error'); return; }
   if (!auth.currentUser) { showToast('Sesi login tidak ditemukan.', 'error'); return; }
-  if (!selectedAttachments.length) { showToast('Minimal satu lampiran wajib disertakan!', 'error'); return; }
-  if (menuId === 'do-balik-dokumentasi' && !selectedAttachments.some(item => item.file.type.startsWith('image/'))) {
-    showToast('Dokumentasi DO Balik wajib menyertakan minimal satu foto.', 'error'); return;
-  }
-  if (selectedAttachments.length > MAX_ATTACHMENTS) { showToast('Maksimal 10 lampiran.', 'error'); return; }
   if (remarks.length > 1000) { showToast('Remarks maksimal 1000 karakter.', 'error'); return; }
 
   submitting = true;
   const startedAt = performance.now();
   const oldButtonText = button?.textContent || '';
-  if (button) { button.disabled = true; button.classList.add('sany-is-loading'); button.textContent = 'MENYIAPKAN TRANSAKSI...'; }
+  if (button) { button.disabled = true; button.classList.add('sany-is-loading'); button.textContent = 'MEMERIKSA UPLOAD...'; }
   setLogisticAttachmentFormLocked(true);
-  if (status) status.textContent = 'Menyimpan lampiran sementara dan menyiapkan sesi upload...';
   let draft = null;
   try {
+    // Match QC's pending-photo-add guard: don't finalize before every file
+    // selected from the PDA picker has been committed to IndexedDB.
+    await waitForPendingLogisticAttachmentAdds_();
+    if (!selectedAttachments.length) throw new Error('Minimal satu lampiran wajib disertakan!');
+    if (menuId === 'do-balik-dokumentasi' && !selectedAttachments.some(item => item.file.type.startsWith('image/'))) {
+      throw new Error('Dokumentasi DO Balik wajib menyertakan minimal satu foto.');
+    }
+    if (selectedAttachments.length > MAX_ATTACHMENTS) throw new Error('Maksimal 10 lampiran.');
+
     draft = await ensureLogisticAttachmentDraft(menuId, doNumber);
     draft.doNumber = doNumber; draft.remarks = remarks; draft.inputMethod = inputMethod;
-    draft.status = 'UPLOADING'; draft.updatedAt = new Date().toISOString();
-    for (let i = 0; i < selectedAttachments.length; i++) {
-      const item = selectedAttachments[i];
-      const records = await getLogisticAttachmentFiles(draft.draftId);
-      const existing = records.find(x => x.attachmentId === item.attachmentId);
-      if (!existing) {
-        const record = {
-          attachmentId: item.attachmentId || createLogisticAttachmentId('logfile'),
-          draftId: draft.draftId, sequence: i + 1, fileName: item.file.name,
-          originalMimeType: item.file.type, originalFileSize: item.file.size,
-          lastModified: Number(item.file.lastModified || Date.now()), blob: item.file,
-          status: 'LOCAL', error: '', uploadPrepared: false, uploadBlob: null,
-          uploadFileName: '', uploadMimeType: '', uploadFileSize: 0,
-          compressionApplied: false, compressionMs: 0, fileId: '', fileUrl: '',
-          createdAt: new Date().toISOString(), updatedAt: new Date().toISOString()
-        };
-        item.attachmentId = record.attachmentId; item.status = 'LOCAL';
-        await putLogisticAttachmentFile(record);
-      } else {
-        existing.sequence = i + 1;
-        if (existing.status === 'UPLOADING') existing.status = 'PENDING';
-        await putLogisticAttachmentFile(existing);
-      }
-    }
+    draft.updatedAt = new Date().toISOString();
     await putLogisticAttachmentDraft(draft);
 
     const token = await auth.currentUser.getIdToken();
-    if (button) button.textContent = 'MEMBUAT SESI UPLOAD...';
-    if (status) status.textContent = 'Memeriksa DO dan menyiapkan sesi dokumentasi...';
-    const created = await callAppsScript({
-      action: 'CREATE_LOGISTIC_ATTACHMENT_SESSION', idToken: token,
-      draftId: draft.draftId, menu: menuId, doNumber, remarks, inputMethod
-    });
-    if (!created.success) throw new Error(created.message || 'Gagal membuat sesi upload.');
-    if (created.session?.status === 'FINALIZED') {
+    const sessionResult = await ensureLogisticAttachmentServerSession(draft, token);
+    if (sessionResult.finalized) {
       await clearLogisticAttachmentDraftData(draft.draftId);
-      await resetScanForm(menuId); showToast('Transaksi sebelumnya sudah tersimpan.', 'success'); return;
+      await resetScanForm(menuId);
+      showToast('Transaksi sebelumnya sudah tersimpan.', 'success');
+      return;
     }
-    const sessionId = created.session?.sessionId || draft.serverSessionId;
-    if (!sessionId) throw new Error('Server tidak mengembalikan Session ID.');
-    draft.serverSessionId = sessionId; await putLogisticAttachmentDraft(draft);
 
-    const remoteStatus = await syncLogisticAttachmentSessionStatus(draft, token).catch(error => {
-      console.warn('[SANY Logistic] Status reconciliation deferred:', error); return null;
-    });
-    if (remoteStatus?.session?.status === 'FINALIZED') {
-      await clearLogisticAttachmentDraftData(draft.draftId);
-      await resetScanForm(menuId); showToast('Transaksi berhasil disimpan dan statusnya berhasil dipulihkan.', 'success'); return;
-    }
+    // Wait for background uploads; retry failed files once on this Save action.
+    // Successfully uploaded files keep their stable Attachment IDs and are not resent.
+    if (button) button.textContent = 'MENYELESAIKAN UPLOAD...';
+    if (status) status.textContent = 'Memastikan semua lampiran tersimpan di Google Drive...';
+    await startLogisticAttachmentUploadPipeline(true);
 
     let records = await getLogisticAttachmentFiles(draft.draftId);
     records.sort((a, b) => Number(a.sequence || 0) - Number(b.sequence || 0));
-    let pending = records.filter(record => record.status !== 'UPLOADED');
-    if (pending.length) {
-      if (button) button.textContent = 'MENGUNGGAH LAMPIRAN...';
-      const firstPass = await runLogisticAttachmentWorkers(pending, sessionId, token, status);
-      if (firstPass.failed) {
-        records = await getLogisticAttachmentFiles(draft.draftId);
-        const retry = records.filter(record => ['FAILED', 'PENDING', 'LOCAL'].includes(record.status));
-        if (retry.length) {
-          if (status) status.textContent = `Mengulang ${retry.length} lampiran yang gagal. Lampiran yang sudah tersimpan tidak diunggah ulang.`;
-          retry.forEach(record => { record.status = 'PENDING'; record.error = ''; });
-          await Promise.all(retry.map(putLogisticAttachmentFile));
-          await runLogisticAttachmentWorkers(retry, sessionId, token, status);
-        }
-      }
+    if (!records.length) throw new Error('Minimal satu lampiran wajib diunggah.');
+    if (menuId === 'do-balik-dokumentasi' && !records.some(record => String(record.originalMimeType || record.mimeType || '').startsWith('image/'))) {
+      throw new Error('Dokumentasi DO Balik wajib menyertakan minimal satu foto.');
     }
-
-    records = await getLogisticAttachmentFiles(draft.draftId);
     const incomplete = records.filter(record => record.status !== 'UPLOADED' || !record.fileId);
-    if (incomplete.length) throw new Error(incomplete.length + ' lampiran belum terkonfirmasi tersimpan. Periksa koneksi lalu tekan SIMPAN lagi.');
+    if (incomplete.length) throw new Error(incomplete.length + ' lampiran belum terkonfirmasi tersimpan. Periksa koneksi dan coba SIMPAN lagi.');
 
     if (button) button.textContent = 'MEMFINALISASI TRANSAKSI...';
     if (status) status.textContent = `${records.length} lampiran sudah tersimpan. Sedang menyimpan transaksi ke Spreadsheet...`;
-    const finalResponse = await callAppsScript({ action: 'FINALIZE_LOGISTIC_ATTACHMENT_SESSION', idToken: token, sessionId });
+    const finalResponse = await callAppsScript({ action: 'FINALIZE_LOGISTIC_ATTACHMENT_SESSION', idToken: token, sessionId: draft.serverSessionId });
     if (!finalResponse.success || finalResponse.status !== 'FINALIZED') {
-      const reconcile = await callAppsScript({ action: 'GET_LOGISTIC_ATTACHMENT_SESSION_STATUS', idToken: token, sessionId }).catch(() => null);
+      const reconcile = await callAppsScript({ action: 'GET_LOGISTIC_ATTACHMENT_SESSION_STATUS', idToken: token, sessionId: draft.serverSessionId }).catch(() => null);
       if (!reconcile?.success || reconcile.session?.status !== 'FINALIZED') {
         throw new Error(finalResponse.message || 'Finalisasi belum dikonfirmasi server. Lampiran yang sudah berhasil tetap tersimpan untuk dilanjutkan.');
       }
     }
 
-    console.info('[SANY Logistic] QC-style upload completed', {
-      menu: menuId, doNumber, sessionId, attachmentCount: records.length,
+    console.info('[SANY Logistic] Background QC-style upload finalized', {
+      menu: menuId, doNumber, sessionId: draft.serverSessionId, attachmentCount: records.length,
       elapsedMs: Math.round(performance.now() - startedAt), uploadWorkers: LOGISTIC_ATTACHMENT_WORKERS
     });
     await clearLogisticAttachmentDraftData(draft.draftId);
@@ -3767,27 +3841,46 @@ async function submitLogisticAttachmentTransaction(menuId) {
 // 50. PILIH FOTO / PDF
 // ==================================================
 
-async function handleAttachments(event) {
+async function waitForPendingLogisticAttachmentAdds_() {
+  // A PDA file picker may still be persisting one or more selected Blobs.
+  while (logisticPendingAttachmentAddTasks.size) {
+    await Promise.allSettled(Array.from(logisticPendingAttachmentAddTasks));
+  }
+}
 
+async function handleAttachments(event) {
   const files = Array.from(event.target.files || []);
-  event.target.value = "";
+  event.target.value = '';
   if (!files.length) return;
 
-  let added = 0;
-  for (const file of files) {
-    try {
-      await saveLogisticAttachmentSelection(file);
-      added++;
-    } catch (error) {
-      showToast(error.message || "Lampiran gagal disimpan sementara.", "error");
+  const addTask = (async () => {
+    let added = 0;
+    for (const file of files) {
+      try {
+        await saveLogisticAttachmentSelection(file);
+        added++;
+      } catch (error) {
+        showToast(error.message || 'Lampiran gagal disimpan sementara.', 'error');
+      }
     }
-  }
 
-  renderAttachmentPreviews();
-  if (added && document.getElementById("saveStatus")) {
-    document.getElementById("saveStatus").textContent =
-      `${added} lampiran tersimpan sementara di perangkat. Tekan SIMPAN untuk memulai upload otomatis.`;
-  }
+    renderAttachmentPreviews();
+    if (added) {
+      const status = document.getElementById('saveStatus');
+      if (status) status.textContent = `${added} lampiran tersimpan lokal. Upload otomatis ke Google Drive sedang dimulai...`;
+      // Same user experience as Inventory QC: upload begins after file selection,
+      // not when the operator later presses SIMPAN.
+      startLogisticAttachmentUploadPipeline(false).catch(error => {
+        console.error('[SANY Logistic] Automatic upload start failed:', error);
+        const target = document.getElementById('saveStatus');
+        if (target) target.textContent = 'Upload otomatis belum dapat dimulai: ' + (error.message || error);
+      });
+    }
+  })();
+
+  logisticPendingAttachmentAddTasks.add(addTask);
+  try { await addTask; }
+  finally { logisticPendingAttachmentAddTasks.delete(addTask); }
 }
 
 
@@ -4413,7 +4506,7 @@ async function initializeBatchStorage() {
 // ==================================================
 
 console.log(
-  "SANY LOGISTIC SYSTEM FRONTEND v3.2.0 LOADED"
+  "SANY LOGISTIC SYSTEM FRONTEND v3.3.1 LOADED"
 );
 
 console.log(

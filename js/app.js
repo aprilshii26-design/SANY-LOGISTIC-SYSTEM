@@ -1,8 +1,8 @@
 /**
  * SANY LOGISTIC SYSTEM
- * FRONTEND v3.2.0
+ * FRONTEND v3.3.0
  * Batch Processing + IndexedDB
- * Self Pickup tetap menggunakan transaksi lama
+ * QC-style per-file attachment upload for Self Pickup + DO Balik
  */
 
 // ==================================================
@@ -35,7 +35,7 @@ const BATCH_MENUS = [
 ];
 
 const DB_NAME = "SANY_LOGISTIC_BATCH";
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const DB_STORE = "batches";
 
 const MAX_ATTACHMENTS = 10;
@@ -223,6 +223,20 @@ function openBatchDatabase() {
           { unique: false }
         );
       }
+
+      // New QC-style attachment stores. Existing batches store and rows are preserved.
+      if (!db.objectStoreNames.contains("attachmentDrafts")) {
+        const drafts = db.createObjectStore("attachmentDrafts", { keyPath: "draftId" });
+        drafts.createIndex("ownerEmail", "ownerEmail", { unique: false });
+        drafts.createIndex("menu", "menu", { unique: false });
+        drafts.createIndex("status", "status", { unique: false });
+      }
+
+      if (!db.objectStoreNames.contains("attachments")) {
+        const attachments = db.createObjectStore("attachments", { keyPath: "attachmentId" });
+        attachments.createIndex("draftId", "draftId", { unique: false });
+        attachments.createIndex("status", "status", { unique: false });
+      }
     };
 
     request.onsuccess = () => {
@@ -242,6 +256,10 @@ function openBatchDatabase() {
         request.error ||
         new Error("Database lokal gagal dibuka.")
       );
+    };
+
+    request.onblocked = () => {
+      reject(new Error("Pembaruan penyimpanan lokal tertahan oleh tab Inventory/Logistic versi lama. Tutup tab atau PWA lain, lalu buka kembali aplikasi."));
     };
   });
 }
@@ -659,6 +677,8 @@ async function openMenu(id) {
   await stopScanner();
 
   clearSelectedAttachments();
+  // The selected file objects are rehydrated from IndexedDB when the menu opens again.
+  currentAttachmentDraft = null;
 
   currentMenu = id;
   currentStep = "scan";
@@ -1424,7 +1444,7 @@ async function handleDOScanned(value) {
 
   if (["selfpickup", "do-balik-dokumentasi"].includes(currentMenu)) {
 
-    openSelfPickupDocumentation();
+    await openSelfPickupDocumentation();
 
   } else {
 
@@ -3050,6 +3070,7 @@ function renderManualSelfPickupControls() {
   };
 
   renderAttachmentPreviews();
+  restoreLocalLogisticAttachmentDraft(currentMenu, document.getElementById("doNumber")?.value || "");
 }
 
 
@@ -3079,7 +3100,7 @@ async function returnToScan() {
 // 48. HALAMAN DOKUMENTASI SELF PICKUP
 // ==================================================
 
-function openSelfPickupDocumentation() {
+async function openSelfPickupDocumentation() {
 
   const isDoBalik = currentMenu === "do-balik-dokumentasi";
   const documentationTitle = isDoBalik
@@ -3263,6 +3284,7 @@ function openSelfPickupDocumentation() {
   };
 
   renderAttachmentPreviews();
+  await restoreLocalLogisticAttachmentDraft(submitMenuId, doNumber);
 }
 
 
@@ -3283,71 +3305,489 @@ function clearSelectedAttachments() {
 }
 
 
+// SANY Logistic QC-style attachment engine (Self Pickup + DO Balik only).
+const LOGISTIC_ATTACHMENT_DRAFT_STORE = 'attachmentDrafts';
+const LOGISTIC_ATTACHMENT_FILE_STORE = 'attachments';
+const LOGISTIC_ATTACHMENT_WORKERS = 8;
+const LOGISTIC_ATTACHMENT_COMPRESSION = Object.freeze({
+  maxDimension: 1600, jpegQuality: 0.72, maxParallelPreparations: 2,
+  minimumSavingBytes: 32 * 1024, minimumSavingRatio: 0.05
+});
+let currentAttachmentDraft = null;
+let logisticAttachmentCompressionActive = 0;
+const logisticAttachmentCompressionWaiters = [];
+
+function createLogisticAttachmentId(prefix) {
+  const bytes = new Uint8Array(16);
+  if (window.crypto?.getRandomValues) window.crypto.getRandomValues(bytes);
+  else for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+  return (prefix || 'log') + '-' + Array.from(bytes).map(v => v.toString(16).padStart(2, '0')).join('');
+}
+
+function logisticAttachmentIDBRequest(storeName, mode, operation) {
+  return openBatchDatabase().then(db => new Promise((resolve, reject) => {
+    const tx = db.transaction(storeName, mode);
+    let request;
+    let result;
+    try { request = operation(tx.objectStore(storeName)); }
+    catch (error) { reject(error); return; }
+    if (request) {
+      request.onsuccess = () => { result = request.result; };
+      request.onerror = () => reject(request.error || new Error('Operasi IndexedDB lampiran gagal.'));
+    }
+    tx.oncomplete = () => resolve(result);
+    tx.onerror = () => reject(tx.error || new Error('Transaksi IndexedDB lampiran gagal.'));
+    tx.onabort = () => reject(tx.error || new Error('Transaksi IndexedDB lampiran dibatalkan.'));
+  }));
+}
+function putLogisticAttachmentDraft(v) { return logisticAttachmentIDBRequest(LOGISTIC_ATTACHMENT_DRAFT_STORE, 'readwrite', s => s.put(v)); }
+function getAllLogisticAttachmentDrafts() { return logisticAttachmentIDBRequest(LOGISTIC_ATTACHMENT_DRAFT_STORE, 'readonly', s => s.getAll()); }
+function deleteLogisticAttachmentDraft(id) { return logisticAttachmentIDBRequest(LOGISTIC_ATTACHMENT_DRAFT_STORE, 'readwrite', s => s.delete(id)); }
+function putLogisticAttachmentFile(v) { return logisticAttachmentIDBRequest(LOGISTIC_ATTACHMENT_FILE_STORE, 'readwrite', s => s.put(v)); }
+function getLogisticAttachmentFiles(id) { return logisticAttachmentIDBRequest(LOGISTIC_ATTACHMENT_FILE_STORE, 'readonly', s => s.index('draftId').getAll(id)); }
+function deleteLogisticAttachmentFile(id) { return logisticAttachmentIDBRequest(LOGISTIC_ATTACHMENT_FILE_STORE, 'readwrite', s => s.delete(id)); }
+
+function getLogisticAttachmentFormValues() {
+  return {
+    doNumber: String(document.getElementById('doNumber')?.value || '').trim(),
+    remarks: String(document.getElementById('remarks')?.value || '').trim()
+  };
+}
+
+async function ensureLogisticAttachmentDraft(menu, doNumber) {
+  const ownerEmail = String(auth.currentUser?.email || currentUser?.email || '').trim().toLowerCase();
+  if (!ownerEmail) throw new Error('Sesi login tidak ditemukan. Silakan login kembali.');
+  const normalizedDO = normalizeDONumber(doNumber);
+
+  if (currentAttachmentDraft && currentAttachmentDraft.menu === menu && currentAttachmentDraft.ownerEmail === ownerEmail &&
+      !['FINALIZED', 'REJECTED'].includes(String(currentAttachmentDraft.status || '').toUpperCase())) {
+    const existingDO = normalizeDONumber(currentAttachmentDraft.doNumber);
+    if (currentAttachmentDraft.serverSessionId && normalizedDO && existingDO !== normalizedDO) {
+      throw new Error('Ada transaksi dokumentasi yang belum selesai untuk DO ' + currentAttachmentDraft.doNumber + '. Selesaikan transaksi tersebut terlebih dahulu.');
+    }
+    // A local-only draft without a DO can be bound when the PIC enters it later.
+    if (!currentAttachmentDraft.serverSessionId && existingDO && normalizedDO && existingDO !== normalizedDO) {
+      // Keep the previous unsent draft safely in IndexedDB, but do not mix its files with the new DO.
+      clearSelectedAttachments();
+      currentAttachmentDraft = null;
+    } else {
+      if (normalizedDO) currentAttachmentDraft.doNumber = String(doNumber).trim();
+      else if (currentAttachmentDraft.doNumber) {
+        const doInput = document.getElementById('doNumber');
+        if (doInput) doInput.value = currentAttachmentDraft.doNumber;
+      }
+      const remarksInput = document.getElementById('remarks');
+      if (remarksInput && remarksInput.dataset.logisticAttachmentDraft !== currentAttachmentDraft.draftId) {
+        remarksInput.value = currentAttachmentDraft.remarks || '';
+        remarksInput.dataset.logisticAttachmentDraft = currentAttachmentDraft.draftId;
+      }
+      if (currentAttachmentDraft.inputMethod) inputMethod = currentAttachmentDraft.inputMethod;
+      currentAttachmentDraft.remarks = remarksInput ? remarksInput.value : currentAttachmentDraft.remarks;
+      currentAttachmentDraft.inputMethod = inputMethod;
+      currentAttachmentDraft.updatedAt = new Date().toISOString();
+      await putLogisticAttachmentDraft(currentAttachmentDraft);
+      return currentAttachmentDraft;
+    }
+  }
+
+  const drafts = await getAllLogisticAttachmentDrafts();
+  const active = drafts.filter(d => d.ownerEmail === ownerEmail && d.menu === menu && !['FINALIZED', 'REJECTED'].includes(String(d.status || '').toUpperCase()));
+  const candidates = (normalizedDO ? active.filter(d => normalizeDONumber(d.doNumber) === normalizedDO) : active)
+    .sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
+  if (candidates.length) {
+    currentAttachmentDraft = candidates[0];
+    const doInput = document.getElementById('doNumber');
+    if (!normalizedDO && currentAttachmentDraft.doNumber && doInput) doInput.value = currentAttachmentDraft.doNumber;
+    const remarksInput = document.getElementById('remarks');
+    if (remarksInput) {
+      remarksInput.value = currentAttachmentDraft.remarks || '';
+      remarksInput.dataset.logisticAttachmentDraft = currentAttachmentDraft.draftId;
+    }
+    if (currentAttachmentDraft.inputMethod) inputMethod = currentAttachmentDraft.inputMethod;
+    const files = await getLogisticAttachmentFiles(currentAttachmentDraft.draftId);
+    clearSelectedAttachments();
+    files.sort((a, b) => Number(a.sequence || 0) - Number(b.sequence || 0));
+    for (const record of files) {
+      if (!record.blob?.size) continue;
+      if (record.status === 'UPLOADING') record.status = 'PENDING';
+      const file = record.blob instanceof File ? record.blob : new File([record.blob], record.fileName || 'attachment', {
+        type: record.originalMimeType || record.mimeType || 'application/octet-stream',
+        lastModified: Number(record.lastModified || Date.now())
+      });
+      selectedAttachments.push({ file, attachmentId: record.attachmentId, status: record.status || 'LOCAL', error: record.error || '', previewUrl: URL.createObjectURL(file) });
+      await putLogisticAttachmentFile(record);
+    }
+    await putLogisticAttachmentDraft(currentAttachmentDraft);
+    renderAttachmentPreviews();
+    if (files.length && document.getElementById('saveStatus')) document.getElementById('saveStatus').textContent = 'Draft dokumentasi sebelumnya dipulihkan dari penyimpanan lokal.';
+    return currentAttachmentDraft;
+  }
+
+  currentAttachmentDraft = {
+    draftId: createLogisticAttachmentId('logdraft'), ownerEmail, menu,
+    doNumber: String(doNumber || '').trim(), remarks: getLogisticAttachmentFormValues().remarks,
+    inputMethod, serverSessionId: '', status: 'DRAFT',
+    createdAt: new Date().toISOString(), updatedAt: new Date().toISOString()
+  };
+  const remarksInput = document.getElementById('remarks');
+  if (remarksInput) remarksInput.dataset.logisticAttachmentDraft = currentAttachmentDraft.draftId;
+  await putLogisticAttachmentDraft(currentAttachmentDraft);
+  return currentAttachmentDraft;
+}
+
+async function restoreLocalLogisticAttachmentDraft(menu, doNumber) {
+  try { await ensureLogisticAttachmentDraft(menu, doNumber); renderAttachmentPreviews(); }
+  catch (error) {
+    console.warn('[SANY Logistic] Draft attachment restore deferred:', error);
+    const status = document.getElementById('saveStatus');
+    if (status) status.textContent = 'Draft sebelumnya belum dapat dipulihkan: ' + error.message;
+  }
+}
+
+async function saveLogisticAttachmentSelection(file) {
+  const values = getLogisticAttachmentFormValues();
+  const draft = await ensureLogisticAttachmentDraft(currentMenu, values.doNumber);
+  const total = selectedAttachments.reduce((sum, x) => sum + Number(x.file?.size || 0), 0);
+  if (!file?.size) throw new Error('File kosong atau tidak dapat dibaca.');
+  if (!ALLOWED_TYPES.includes(file.type)) throw new Error('Format tidak didukung: ' + file.name);
+  if (file.size > MAX_FILE_SIZE) throw new Error(file.name + ' melebihi batas 5 MB.');
+  if (selectedAttachments.length >= MAX_ATTACHMENTS) throw new Error('Maksimal 10 lampiran.');
+  if (total + file.size > MAX_TOTAL_SIZE) throw new Error('Total lampiran maksimal 20 MB.');
+  const record = {
+    attachmentId: createLogisticAttachmentId('logfile'), draftId: draft.draftId,
+    sequence: selectedAttachments.length + 1, fileName: file.name,
+    originalMimeType: file.type, originalFileSize: file.size,
+    lastModified: Number(file.lastModified || Date.now()), blob: file,
+    status: 'LOCAL', error: '', uploadPrepared: false, uploadBlob: null,
+    uploadFileName: '', uploadMimeType: '', uploadFileSize: 0,
+    compressionApplied: false, compressionMs: 0, fileId: '', fileUrl: '',
+    createdAt: new Date().toISOString(), updatedAt: new Date().toISOString()
+  };
+  await putLogisticAttachmentFile(record);
+  selectedAttachments.push({ file, attachmentId: record.attachmentId, status: 'LOCAL', error: '', previewUrl: URL.createObjectURL(file) });
+  draft.updatedAt = new Date().toISOString();
+  await putLogisticAttachmentDraft(draft);
+}
+
+function setLogisticAttachmentFormLocked(locked) {
+  ['capturePhotoButton', 'cameraAttachment', 'galleryAttachment'].forEach(id => {
+    const element = document.getElementById(id);
+    if (element) element.disabled = Boolean(locked);
+  });
+  document.querySelectorAll('#attachmentPreviewList button').forEach(button => { button.disabled = Boolean(locked); });
+}
+
+async function withLogisticAttachmentCompressionSlot(task) {
+  if (logisticAttachmentCompressionActive < LOGISTIC_ATTACHMENT_COMPRESSION.maxParallelPreparations) logisticAttachmentCompressionActive++;
+  else await new Promise(resolve => logisticAttachmentCompressionWaiters.push(resolve));
+  try { return await task(); }
+  finally {
+    const next = logisticAttachmentCompressionWaiters.shift();
+    if (next) next(); else logisticAttachmentCompressionActive = Math.max(0, logisticAttachmentCompressionActive - 1);
+  }
+}
+
+function logisticAttachmentCompressedName(name) {
+  const value = String(name || 'attachment').trim() || 'attachment';
+  return (value.replace(/\.[^./\\]+$/, '') || 'attachment') + '.jpg';
+}
+
+async function prepareLogisticAttachmentForUpload(record) {
+  const original = record.blob;
+  const originalName = record.fileName || 'attachment';
+  const originalMime = String(record.originalMimeType || original.type || '').toLowerCase();
+  const originalSize = Number(record.originalFileSize || original.size || 0);
+  if (record.uploadPrepared) {
+    const blob = record.uploadBlob?.size ? record.uploadBlob : original;
+    return { blob, fileName: record.uploadFileName || originalName, mimeType: record.uploadMimeType || originalMime,
+      uploadSize: Number(record.uploadFileSize || blob.size), compressionApplied: Boolean(record.compressionApplied) };
+  }
+  let artifact = { blob: original, fileName: originalName, mimeType: originalMime, uploadSize: originalSize, compressionApplied: false };
+  if (originalMime.startsWith('image/')) {
+    artifact = await withLogisticAttachmentCompressionSlot(async () => {
+      const started = performance.now();
+      let bitmap = null, canvas = null;
+      try {
+        if (typeof createImageBitmap !== 'function') return artifact;
+        bitmap = await createImageBitmap(original);
+        const maxSide = Math.max(bitmap.width, bitmap.height);
+        if (!maxSide) return artifact;
+        const scale = Math.min(1, LOGISTIC_ATTACHMENT_COMPRESSION.maxDimension / maxSide);
+        canvas = document.createElement('canvas');
+        canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+        canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+        const ctx = canvas.getContext('2d', { alpha: false });
+        if (!ctx) return artifact;
+        ctx.fillStyle = '#ffffff'; ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+        const compressed = await new Promise((resolve, reject) => canvas.toBlob(
+          blob => blob ? resolve(blob) : reject(new Error('Canvas gagal menghasilkan JPEG.')),
+          'image/jpeg', LOGISTIC_ATTACHMENT_COMPRESSION.jpegQuality
+        ));
+        const savedBytes = originalSize - compressed.size;
+        const required = Math.max(LOGISTIC_ATTACHMENT_COMPRESSION.minimumSavingBytes, Math.round(originalSize * LOGISTIC_ATTACHMENT_COMPRESSION.minimumSavingRatio));
+        if (savedBytes < required) return artifact;
+        return { blob: compressed, fileName: logisticAttachmentCompressedName(originalName), mimeType: 'image/jpeg', uploadSize: compressed.size, compressionApplied: true, compressionMs: Math.round(performance.now() - started) };
+      } catch (error) {
+        console.warn('[SANY Logistic] Photo compression fallback:', error);
+        return artifact;
+      } finally {
+        if (bitmap?.close) bitmap.close();
+        if (canvas) { canvas.width = 0; canvas.height = 0; }
+      }
+    });
+  }
+  record.uploadPrepared = true;
+  record.uploadBlob = artifact.compressionApplied ? artifact.blob : null;
+  record.uploadFileName = artifact.fileName;
+  record.uploadMimeType = artifact.mimeType;
+  record.uploadFileSize = artifact.uploadSize;
+  record.compressionApplied = artifact.compressionApplied;
+  record.compressionMs = artifact.compressionMs || 0;
+  await putLogisticAttachmentFile(record);
+  return artifact;
+}
+
+async function uploadOneLogisticAttachment(record, sessionId, token) {
+  const selected = selectedAttachments.find(item => item.attachmentId === record.attachmentId);
+  try {
+    if (!record.blob?.size) throw new Error('File asli tidak tersedia di perangkat. Pilih ulang lampiran.');
+    record.status = 'UPLOADING'; record.error = '';
+    await putLogisticAttachmentFile(record);
+    if (selected) { selected.status = 'UPLOADING'; selected.error = ''; }
+    renderAttachmentPreviews();
+    const artifact = await prepareLogisticAttachmentForUpload(record);
+    if (!artifact.blob?.size || artifact.uploadSize > MAX_FILE_SIZE) throw new Error('Ukuran lampiran setelah persiapan melebihi 5 MB.');
+    const base64 = await readFileBase64(artifact.blob);
+    const payload = {
+      action: 'UPLOAD_LOGISTIC_ATTACHMENT', idToken: token, sessionId,
+      attachmentId: record.attachmentId, sequence: Number(record.sequence || 1),
+      fileName: artifact.fileName, mimeType: artifact.mimeType,
+      fileSize: artifact.uploadSize, base64
+    };
+    let response = await callAppsScript(payload);
+    if (!response.success) throw new Error(response.message || 'Upload lampiran gagal.');
+    let upload = response.attachment || {};
+    for (let attempt = 0; upload.inProgress && attempt < 4; attempt++) {
+      await new Promise(resolve => setTimeout(resolve, 1500));
+      response = await callAppsScript(payload);
+      if (!response.success) throw new Error(response.message || 'Upload lampiran gagal.');
+      upload = response.attachment || {};
+    }
+    if (!upload.fileId || upload.status !== 'UPLOADED') throw new Error(upload.message || 'Backend belum mengonfirmasi file tersimpan.');
+    record.status = 'UPLOADED'; record.fileId = upload.fileId; record.fileUrl = upload.fileUrl || '';
+    record.uploadedAt = new Date().toISOString(); record.error = '';
+    await putLogisticAttachmentFile(record);
+    if (selected) { selected.status = 'UPLOADED'; selected.error = ''; }
+    renderAttachmentPreviews();
+    return { success: true, attachmentId: record.attachmentId };
+  } catch (error) {
+    record.status = 'FAILED'; record.error = String(error.message || error).slice(0, 400);
+    record.updatedAt = new Date().toISOString();
+    await putLogisticAttachmentFile(record);
+    if (selected) { selected.status = 'FAILED'; selected.error = record.error; }
+    renderAttachmentPreviews();
+    console.error('[SANY Logistic] Attachment upload failed:', record.attachmentId, error);
+    return { success: false, attachmentId: record.attachmentId, message: record.error };
+  }
+}
+
+async function runLogisticAttachmentWorkers(records, sessionId, token, statusElement) {
+  let cursor = 0, completed = 0, succeeded = 0, failed = 0;
+  const total = records.length;
+  async function worker() {
+    while (true) {
+      const index = cursor++;
+      if (index >= total) return;
+      const result = await uploadOneLogisticAttachment(records[index], sessionId, token);
+      completed++;
+      if (result.success) succeeded++; else failed++;
+      if (statusElement) statusElement.textContent = `Upload lampiran ${completed}/${total} · ${succeeded} tersimpan · ${failed} gagal.`;
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(LOGISTIC_ATTACHMENT_WORKERS, Math.max(1, total)) }, () => worker()));
+  return { total, succeeded, failed };
+}
+
+async function syncLogisticAttachmentSessionStatus(draft, token) {
+  if (!draft.serverSessionId) return null;
+  const response = await callAppsScript({ action: 'GET_LOGISTIC_ATTACHMENT_SESSION_STATUS', idToken: token, sessionId: draft.serverSessionId });
+  if (!response.success || !response.found) return null;
+  const remote = new Map((response.attachments || []).map(item => [item.attachmentId, item]));
+  const local = await getLogisticAttachmentFiles(draft.draftId);
+  for (const record of local) {
+    const server = remote.get(record.attachmentId);
+    if (server?.status === 'UPLOADED' && server.fileId) {
+      record.status = 'UPLOADED'; record.fileId = server.fileId; record.fileUrl = server.fileUrl || ''; record.error = '';
+      await putLogisticAttachmentFile(record);
+      const selected = selectedAttachments.find(item => item.attachmentId === record.attachmentId);
+      if (selected) { selected.status = 'UPLOADED'; selected.error = ''; }
+    }
+  }
+  return response;
+}
+
+async function clearLogisticAttachmentDraftData(draftId) {
+  const files = await getLogisticAttachmentFiles(draftId);
+  await Promise.all(files.map(file => deleteLogisticAttachmentFile(file.attachmentId)));
+  await deleteLogisticAttachmentDraft(draftId);
+  currentAttachmentDraft = null;
+}
+
+async function submitLogisticAttachmentTransaction(menuId) {
+  if (submitting) return;
+  const doNumber = String(document.getElementById('doNumber')?.value || '').trim();
+  const remarks = String(document.getElementById('remarks')?.value || '').trim();
+  const status = document.getElementById('saveStatus');
+  const button = document.getElementById('saveButton');
+  if (!doNumber) { showToast('DO Number wajib diisi!', 'error'); return; }
+  if (!auth.currentUser) { showToast('Sesi login tidak ditemukan.', 'error'); return; }
+  if (!selectedAttachments.length) { showToast('Minimal satu lampiran wajib disertakan!', 'error'); return; }
+  if (menuId === 'do-balik-dokumentasi' && !selectedAttachments.some(item => item.file.type.startsWith('image/'))) {
+    showToast('Dokumentasi DO Balik wajib menyertakan minimal satu foto.', 'error'); return;
+  }
+  if (selectedAttachments.length > MAX_ATTACHMENTS) { showToast('Maksimal 10 lampiran.', 'error'); return; }
+  if (remarks.length > 1000) { showToast('Remarks maksimal 1000 karakter.', 'error'); return; }
+
+  submitting = true;
+  const startedAt = performance.now();
+  const oldButtonText = button?.textContent || '';
+  if (button) { button.disabled = true; button.classList.add('sany-is-loading'); button.textContent = 'MENYIAPKAN TRANSAKSI...'; }
+  setLogisticAttachmentFormLocked(true);
+  if (status) status.textContent = 'Menyimpan lampiran sementara dan menyiapkan sesi upload...';
+  let draft = null;
+  try {
+    draft = await ensureLogisticAttachmentDraft(menuId, doNumber);
+    draft.doNumber = doNumber; draft.remarks = remarks; draft.inputMethod = inputMethod;
+    draft.status = 'UPLOADING'; draft.updatedAt = new Date().toISOString();
+    for (let i = 0; i < selectedAttachments.length; i++) {
+      const item = selectedAttachments[i];
+      const records = await getLogisticAttachmentFiles(draft.draftId);
+      const existing = records.find(x => x.attachmentId === item.attachmentId);
+      if (!existing) {
+        const record = {
+          attachmentId: item.attachmentId || createLogisticAttachmentId('logfile'),
+          draftId: draft.draftId, sequence: i + 1, fileName: item.file.name,
+          originalMimeType: item.file.type, originalFileSize: item.file.size,
+          lastModified: Number(item.file.lastModified || Date.now()), blob: item.file,
+          status: 'LOCAL', error: '', uploadPrepared: false, uploadBlob: null,
+          uploadFileName: '', uploadMimeType: '', uploadFileSize: 0,
+          compressionApplied: false, compressionMs: 0, fileId: '', fileUrl: '',
+          createdAt: new Date().toISOString(), updatedAt: new Date().toISOString()
+        };
+        item.attachmentId = record.attachmentId; item.status = 'LOCAL';
+        await putLogisticAttachmentFile(record);
+      } else {
+        existing.sequence = i + 1;
+        if (existing.status === 'UPLOADING') existing.status = 'PENDING';
+        await putLogisticAttachmentFile(existing);
+      }
+    }
+    await putLogisticAttachmentDraft(draft);
+
+    const token = await auth.currentUser.getIdToken();
+    if (button) button.textContent = 'MEMBUAT SESI UPLOAD...';
+    if (status) status.textContent = 'Memeriksa DO dan menyiapkan sesi dokumentasi...';
+    const created = await callAppsScript({
+      action: 'CREATE_LOGISTIC_ATTACHMENT_SESSION', idToken: token,
+      draftId: draft.draftId, menu: menuId, doNumber, remarks, inputMethod
+    });
+    if (!created.success) throw new Error(created.message || 'Gagal membuat sesi upload.');
+    if (created.session?.status === 'FINALIZED') {
+      await clearLogisticAttachmentDraftData(draft.draftId);
+      await resetScanForm(menuId); showToast('Transaksi sebelumnya sudah tersimpan.', 'success'); return;
+    }
+    const sessionId = created.session?.sessionId || draft.serverSessionId;
+    if (!sessionId) throw new Error('Server tidak mengembalikan Session ID.');
+    draft.serverSessionId = sessionId; await putLogisticAttachmentDraft(draft);
+
+    const remoteStatus = await syncLogisticAttachmentSessionStatus(draft, token).catch(error => {
+      console.warn('[SANY Logistic] Status reconciliation deferred:', error); return null;
+    });
+    if (remoteStatus?.session?.status === 'FINALIZED') {
+      await clearLogisticAttachmentDraftData(draft.draftId);
+      await resetScanForm(menuId); showToast('Transaksi berhasil disimpan dan statusnya berhasil dipulihkan.', 'success'); return;
+    }
+
+    let records = await getLogisticAttachmentFiles(draft.draftId);
+    records.sort((a, b) => Number(a.sequence || 0) - Number(b.sequence || 0));
+    let pending = records.filter(record => record.status !== 'UPLOADED');
+    if (pending.length) {
+      if (button) button.textContent = 'MENGUNGGAH LAMPIRAN...';
+      const firstPass = await runLogisticAttachmentWorkers(pending, sessionId, token, status);
+      if (firstPass.failed) {
+        records = await getLogisticAttachmentFiles(draft.draftId);
+        const retry = records.filter(record => ['FAILED', 'PENDING', 'LOCAL'].includes(record.status));
+        if (retry.length) {
+          if (status) status.textContent = `Mengulang ${retry.length} lampiran yang gagal. Lampiran yang sudah tersimpan tidak diunggah ulang.`;
+          retry.forEach(record => { record.status = 'PENDING'; record.error = ''; });
+          await Promise.all(retry.map(putLogisticAttachmentFile));
+          await runLogisticAttachmentWorkers(retry, sessionId, token, status);
+        }
+      }
+    }
+
+    records = await getLogisticAttachmentFiles(draft.draftId);
+    const incomplete = records.filter(record => record.status !== 'UPLOADED' || !record.fileId);
+    if (incomplete.length) throw new Error(incomplete.length + ' lampiran belum terkonfirmasi tersimpan. Periksa koneksi lalu tekan SIMPAN lagi.');
+
+    if (button) button.textContent = 'MEMFINALISASI TRANSAKSI...';
+    if (status) status.textContent = `${records.length} lampiran sudah tersimpan. Sedang menyimpan transaksi ke Spreadsheet...`;
+    const finalResponse = await callAppsScript({ action: 'FINALIZE_LOGISTIC_ATTACHMENT_SESSION', idToken: token, sessionId });
+    if (!finalResponse.success || finalResponse.status !== 'FINALIZED') {
+      const reconcile = await callAppsScript({ action: 'GET_LOGISTIC_ATTACHMENT_SESSION_STATUS', idToken: token, sessionId }).catch(() => null);
+      if (!reconcile?.success || reconcile.session?.status !== 'FINALIZED') {
+        throw new Error(finalResponse.message || 'Finalisasi belum dikonfirmasi server. Lampiran yang sudah berhasil tetap tersimpan untuk dilanjutkan.');
+      }
+    }
+
+    console.info('[SANY Logistic] QC-style upload completed', {
+      menu: menuId, doNumber, sessionId, attachmentCount: records.length,
+      elapsedMs: Math.round(performance.now() - startedAt), uploadWorkers: LOGISTIC_ATTACHMENT_WORKERS
+    });
+    await clearLogisticAttachmentDraftData(draft.draftId);
+    await resetScanForm(menuId);
+    showToast(finalResponse.message || 'Transaksi berhasil disimpan.', 'success');
+  } catch (error) {
+    console.error('[SANY Logistic] Attachment transaction failed:', error);
+    if (draft) { draft.status = 'OPEN'; draft.updatedAt = new Date().toISOString(); await putLogisticAttachmentDraft(draft).catch(() => {}); }
+    if (status) status.textContent = error.message || 'Penyimpanan gagal.';
+    showToast('Gagal menyimpan: ' + (error.message || error), 'error');
+    if (button) {
+      button.disabled = false; button.classList.remove('sany-is-loading');
+      button.textContent = oldButtonText || (menuId === 'do-balik-dokumentasi' ? 'SIMPAN DOKUMENTASI DO BALIK' : 'SIMPAN TRANSAKSI');
+    }
+    setLogisticAttachmentFormLocked(false);
+  } finally {
+    submitting = false;
+  }
+}
+
 // ==================================================
 // 50. PILIH FOTO / PDF
 // ==================================================
 
-function handleAttachments(event) {
+async function handleAttachments(event) {
 
-  const files = Array.from(
-    event.target.files || []
-  );
-
+  const files = Array.from(event.target.files || []);
   event.target.value = "";
-
   if (!files.length) return;
 
+  let added = 0;
   for (const file of files) {
-
-    if (!ALLOWED_TYPES.includes(file.type)) {
-
-      showToast(
-        "Format tidak didukung: " + file.name,
-        "error"
-      );
-
-      continue;
+    try {
+      await saveLogisticAttachmentSelection(file);
+      added++;
+    } catch (error) {
+      showToast(error.message || "Lampiran gagal disimpan sementara.", "error");
     }
-
-    if (file.size > MAX_FILE_SIZE) {
-
-      showToast(
-        file.name + " melebihi batas 5 MB.",
-        "error"
-      );
-
-      continue;
-    }
-
-    if (selectedAttachments.length >= MAX_ATTACHMENTS) {
-
-      showToast("Maksimal 10 lampiran.", "error");
-
-      break;
-    }
-
-    const currentTotal = selectedAttachments.reduce(
-      (sum, item) => sum + item.file.size,
-      0
-    );
-
-    if (currentTotal + file.size > MAX_TOTAL_SIZE) {
-
-      showToast(
-        "Total lampiran maksimal 20 MB.",
-        "error"
-      );
-
-      continue;
-    }
-
-    selectedAttachments.push({
-      file,
-      previewUrl: URL.createObjectURL(file)
-    });
   }
 
   renderAttachmentPreviews();
+  if (added && document.getElementById("saveStatus")) {
+    document.getElementById("saveStatus").textContent =
+      `${added} lampiran tersimpan sementara di perangkat. Tekan SIMPAN untuk memulai upload otomatis.`;
+  }
 }
 
 
@@ -3356,112 +3796,61 @@ function handleAttachments(event) {
 // ==================================================
 
 function renderAttachmentPreviews() {
-
-  const container = document.getElementById(
-    "attachmentPreviewList"
-  );
-
-  const status = document.getElementById(
-    "attachmentStatus"
-  );
-
+  const container = document.getElementById("attachmentPreviewList");
+  const status = document.getElementById("attachmentStatus");
   if (!container || !status) return;
 
   container.innerHTML = "";
-
   selectedAttachments.forEach((item, index) => {
-
     const card = document.createElement("div");
-
-    card.style.cssText = `
-      border:1px solid #ddd;
-      border-radius:8px;
-      padding:7px;
-      min-width:0;
-    `;
+    card.style.cssText = "border:1px solid #ddd;border-radius:8px;padding:7px;min-width:0;";
 
     if (item.file.type.startsWith("image/")) {
-
       const img = document.createElement("img");
-
       img.src = item.previewUrl;
-
-      img.style.cssText = `
-        width:100%;
-        height:120px;
-        object-fit:cover;
-        border-radius:5px;
-      `;
-
+      img.style.cssText = "width:100%;height:120px;object-fit:cover;border-radius:5px;";
       card.appendChild(img);
-
     } else {
-
       const pdf = document.createElement("div");
-
-      pdf.style.cssText = `
-        height:120px;
-        display:flex;
-        flex-direction:column;
-        align-items:center;
-        justify-content:center;
-        background:#fff1f1;
-        border-radius:5px;
-        color:#C62828;
-        font-weight:bold;
-      `;
-
-      pdf.innerHTML = `
-        <div style="font-size:35px">PDF</div>
-        <div style="font-size:12px">Dokumen PDF</div>
-      `;
-
+      pdf.style.cssText = "height:120px;display:flex;flex-direction:column;align-items:center;justify-content:center;background:#fff1f1;border-radius:5px;color:#C62828;font-weight:bold;";
+      pdf.innerHTML = '<div style="font-size:35px">PDF</div><div style="font-size:12px">Dokumen PDF</div>';
       card.appendChild(pdf);
     }
 
     const filename = document.createElement("div");
-
     filename.textContent = item.file.name;
-
-    filename.style.cssText = `
-      font-size:11px;
-      overflow-wrap:anywhere;
-      margin:5px 0;
-    `;
-
+    filename.style.cssText = "font-size:11px;overflow-wrap:anywhere;margin:5px 0;";
     const size = document.createElement("div");
-
-    size.textContent =
-      (item.file.size / 1024 / 1024).toFixed(2) + " MB";
-
+    size.textContent = (item.file.size / 1024 / 1024).toFixed(2) + " MB";
     size.style.fontSize = "11px";
-
+    const progress = document.createElement("div");
+    progress.textContent = ({
+      LOCAL: "TERSIMPAN DI PERANGKAT", PENDING: "MENUNGGU UPLOAD",
+      UPLOADING: "SEDANG DIUNGGAH", UPLOADED: "TERSIMPAN DI DRIVE",
+      FAILED: "UPLOAD GAGAL", NEEDS_RESELECT: "PILIH ULANG FILE"
+    })[item.status || "LOCAL"] || "TERSIMPAN DI PERANGKAT";
+    progress.style.cssText = "font-size:10px;font-weight:700;margin-top:5px;color:" +
+      (item.status === "UPLOADED" ? "#188038" : item.status === "FAILED" ? "#c62828" : "#555");
     const remove = document.createElement("button");
-
     remove.type = "button";
     remove.textContent = "HAPUS";
-
-    remove.style.cssText = `
-      width:100%;
-      margin-top:7px;
-      padding:7px;
-    `;
-
+    remove.style.cssText = "width:100%;margin-top:7px;padding:7px;";
+    remove.disabled = Boolean(currentAttachmentDraft && currentAttachmentDraft.serverSessionId) || submitting;
     remove.onclick = () => removeAttachment(index);
-
-    card.append(filename, size, remove);
-
+    card.append(filename, size, progress);
+    if (item.error) {
+      const error = document.createElement("div");
+      error.textContent = item.error;
+      error.style.cssText = "font-size:10px;color:#c62828;margin-top:4px;overflow-wrap:anywhere;";
+      card.appendChild(error);
+    }
+    card.appendChild(remove);
     container.appendChild(card);
   });
 
-  const totalSize = selectedAttachments.reduce(
-    (sum, item) => sum + item.file.size,
-    0
-  );
-
-  status.textContent =
-    `Lampiran: ${selectedAttachments.length}/10 | Total: ` +
-    (totalSize / 1024 / 1024).toFixed(2) + " MB";
+  const totalSize = selectedAttachments.reduce((sum, item) => sum + Number(item.file?.size || 0), 0);
+  const uploaded = selectedAttachments.filter(item => item.status === "UPLOADED").length;
+  status.textContent = `Lampiran: ${selectedAttachments.length}/10 | ${uploaded} tersimpan | Total: ${(totalSize / 1024 / 1024).toFixed(2)} MB`;
 }
 
 
@@ -3469,18 +3858,28 @@ function renderAttachmentPreviews() {
 // 52. HAPUS LAMPIRAN
 // ==================================================
 
-function removeAttachment(index) {
-
+async function removeAttachment(index) {
   const item = selectedAttachments[index];
-
   if (!item) return;
-
-  if (item.previewUrl) {
-    URL.revokeObjectURL(item.previewUrl);
+  if (currentAttachmentDraft?.serverSessionId) {
+    showToast("Sesi upload sudah dimulai. Lampiran tidak dapat dihapus agar file Drive tidak tertinggal tanpa transaksi.", "error");
+    return;
   }
 
+  if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
   selectedAttachments.splice(index, 1);
+  if (item.attachmentId) await deleteLogisticAttachmentFile(item.attachmentId).catch(() => {});
 
+  if (currentAttachmentDraft) {
+    const records = await getLogisticAttachmentFiles(currentAttachmentDraft.draftId).catch(() => []);
+    records.sort((a, b) => Number(a.sequence || 0) - Number(b.sequence || 0));
+    for (let i = 0; i < records.length; i++) {
+      records[i].sequence = i + 1;
+      await putLogisticAttachmentFile(records[i]);
+    }
+    currentAttachmentDraft.updatedAt = new Date().toISOString();
+    await putLogisticAttachmentDraft(currentAttachmentDraft);
+  }
   renderAttachmentPreviews();
 }
 
@@ -3941,267 +4340,16 @@ async function resetScanForm(id) {
 // ==================================================
 
 async function submitScan(id) {
-
   if (submitting) return;
-
-  // Batch menu tidak boleh masuk ke transaksi satuan.
   if (BATCH_MENUS.includes(id)) {
-
-    showToast(
-      "Menu ini menggunakan Batch Processing.",
-      "error"
-    );
-
+    showToast("Menu ini menggunakan Batch Processing.", "error");
     return;
   }
-
-  const attachmentMenus = ["selfpickup", "do-balik-dokumentasi"];
-
-  if (!attachmentMenus.includes(id)) {
-
-    showToast(
-      "Menu transaksi ini tidak tersedia dalam alur transaksi satuan.",
-      "error"
-    );
-
+  if (!["selfpickup", "do-balik-dokumentasi"].includes(id)) {
+    showToast("Menu transaksi ini tidak tersedia dalam alur transaksi satuan.", "error");
     return;
   }
-
-  const doInput = document.getElementById("doNumber");
-
-  const doNumber = doInput
-    ? doInput.value.trim()
-    : "";
-
-  const remarksInput = document.getElementById("remarks");
-
-  const remarks = remarksInput
-    ? remarksInput.value.trim()
-    : "";
-
-  const status = document.getElementById("saveStatus");
-
-  const button = document.getElementById("saveButton");
-
-  if (!doNumber) {
-
-    showToast("DO Number wajib diisi!", "error");
-
-    return;
-  }
-
-  if (!auth.currentUser) {
-
-    showToast(
-      "Sesi login tidak ditemukan.",
-      "error"
-    );
-
-    return;
-  }
-
-  if (selectedAttachments.length === 0) {
-
-    showToast(
-      "Minimal satu lampiran wajib disertakan!",
-      "error"
-    );
-
-    return;
-  }
-
-  if (
-    id === "do-balik-dokumentasi" &&
-    !selectedAttachments.some(item => item.file.type.startsWith("image/"))
-  ) {
-    showToast(
-      "Dokumentasi DO Balik wajib menyertakan minimal satu foto.",
-      "error"
-    );
-    return;
-  }
-
-  if (selectedAttachments.length > MAX_ATTACHMENTS) {
-
-    showToast(
-      "Maksimal 10 lampiran.",
-      "error"
-    );
-
-    return;
-  }
-
-  if (remarks.length > 1000) {
-
-    showToast(
-      "Remarks maksimal 1000 karakter.",
-      "error"
-    );
-
-    return;
-  }
-
-  submitting = true;
-
-  const clientStartedAt = performance.now();
-
-  try {
-
-    button.disabled = true;
-    button.classList.add("sany-is-loading");
-
-    button.textContent = "MENYIAPKAN...";
-
-    if (status) {
-      status.textContent = "Menyiapkan transaksi...";
-    }
-
-    const token = await auth.currentUser.getIdToken();
-
-    const payload = {
-      action: "SCAN",
-      idToken: token,
-      menu: id,
-      doNumber: doNumber,
-      remarks: remarks,
-      inputMethod: inputMethod
-    };
-
-    const preparationStartedAt = performance.now();
-
-    const attachments = [];
-
-    for (
-      let i = 0;
-      i < selectedAttachments.length;
-      i++
-    ) {
-
-      const item = selectedAttachments[i];
-
-      const file = item.file;
-
-      if (status) {
-
-        status.textContent =
-          `Menyiapkan lampiran ${i + 1}/` +
-          `${selectedAttachments.length}...`;
-      }
-
-      let blob;
-      let mimeType;
-
-      if (file.type.startsWith("image/")) {
-
-        blob = await compressPhoto(file);
-
-        mimeType = "image/jpeg";
-
-      } else if (file.type === "application/pdf") {
-
-        blob = file;
-
-        mimeType = "application/pdf";
-
-      } else {
-
-        throw new Error(
-          "Format lampiran tidak didukung."
-        );
-      }
-
-      const fileBase64 = await readFileBase64(blob);
-
-      attachments.push({
-        fileBase64: fileBase64,
-        mimeType: mimeType
-      });
-    }
-
-    const totalBytes = attachments.reduce(
-      (sum, item) =>
-        sum + Math.floor(item.fileBase64.length * 0.75),
-      0
-    );
-
-    if (totalBytes > MAX_TOTAL_SIZE) {
-
-      throw new Error(
-        "Total lampiran melebihi 20 MB."
-      );
-    }
-
-    payload.attachments = attachments;
-
-    const preparationMs =
-      performance.now() - preparationStartedAt;
-
-    if (status) {
-      status.textContent = "Mengirim transaksi ke server...";
-    }
-
-    button.textContent = "MENGIRIM...";
-
-    const serverStartedAt = performance.now();
-
-    const result = await callAppsScript(payload);
-
-    const serverRoundTripMs =
-      performance.now() - serverStartedAt;
-
-    const totalClientMs =
-      performance.now() - clientStartedAt;
-
-    if (!result.success) {
-
-      throw new Error(
-        result.message || "Penyimpanan gagal."
-      );
-    }
-
-    console.log("SANY ATTACHMENT TRANSACTION PERFORMANCE", {
-      menu: id,
-      doNumber: doNumber,
-      preparationMs: Math.round(preparationMs),
-      serverRoundTripMs: Math.round(serverRoundTripMs),
-      serverDurationMs: result.durationMs,
-      totalClientMs: Math.round(totalClientMs)
-    });
-
-    await resetScanForm(id);
-
-    showToast(
-      result.message || "Transaksi berhasil disimpan.",
-      "success"
-    );
-
-  } catch (error) {
-
-    console.error("Simpan transaksi lampiran:", error);
-
-    if (status) {
-      status.textContent = error.message;
-    }
-
-    showToast(
-      "Gagal menyimpan: " + error.message,
-      "error"
-    );
-
-    if (button) {
-
-      button.disabled = false;
-      button.classList.remove("sany-is-loading");
-
-      button.textContent = id === "do-balik-dokumentasi"
-        ? "SIMPAN DOKUMENTASI DO BALIK"
-        : "SIMPAN TRANSAKSI";
-    }
-
-  } finally {
-
-    submitting = false;
-  }
+  await submitLogisticAttachmentTransaction(id);
 }
 
 
